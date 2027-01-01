@@ -2,6 +2,7 @@ import { BCConnection } from "./connection";
 import { WinnersDiceGame } from "./game";
 import { log, logError } from "./logger";
 import { decodeMessage } from "./decodeMessage";
+import { ECHO_MESSAGE, hasEchoClothes } from "./echo";
 import { Player, BCChatMessage, BCRoomSync, BCMemberEvent } from "./types";
 import { botRole, secrets } from "./secrets";
 import { readPendingUpdate, getSeenVersion, markVersionSeen, PendingUpdate } from "./pendingUpdate";
@@ -73,6 +74,12 @@ async function main() {
                 data.Content === "ActionActivateSafewordReleaseAll")) {
             log(`Safeword detected from ${name} (#${memberNumber}): ${data.Content}`);
             game.handleSafewordUsed(memberNumber);
+            return;
+        }
+
+        // Echo's players tell each other they have it; without an answer their game puts back what the bot takes off.
+        if (data.Type === "Hidden" && data.Content === ECHO_MESSAGE) {
+            if (memberNumber !== bot.getMemberNumber() && hasEchoClothes(data)) bot.tellEcho(memberNumber);
             return;
         }
 
