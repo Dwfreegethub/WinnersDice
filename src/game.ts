@@ -1,3 +1,4 @@
+import { isClothes } from "./echo";
 import * as fs from "fs";
 import * as path from "path";
 import { BCConnection } from "./connection";
@@ -7069,6 +7070,7 @@ export class WinnersDiceGame {
     // END_GAME_STRIP_MAX_ATTEMPTS total attempts before whispering the
     // winner to remove it by hand.
     private stripWinnerItem(memberNumber: number, slotDisplay: string, group: string, attempt: number): void {
+        if (attempt > 1) this.bot.tellEcho(memberNumber);   // in case it came back because their Echo never heard it
         this.bot.removeItem(memberNumber, group);
 
         setTimeout(() => {
@@ -7102,9 +7104,7 @@ export class WinnersDiceGame {
     // (those start with "Item", handled by activeBondage/activeLocks) and isn't
     // a body/cosmetic group in the denylist. See NON_CLOTHING_GROUPS.
     private isClothingGroup(group: string): boolean {
-        if (!group) return false;
-        if (group.startsWith("Item")) return false;
-        return !NON_CLOTHING_GROUPS.has(group);
+        return !NON_CLOTHING_GROUPS.has(group) && (isClothes(group, NON_CLOTHING_GROUPS) || group.startsWith("Luzi_"));   // Echo's jewelry and the like may come off here
     }
 
     // Called for every character sync (before roomCharacters is overwritten, so
@@ -7284,6 +7284,7 @@ export class WinnersDiceGame {
     // `subject` is the possessive used in the confirm whisper — "your" for a
     // player helping themselves, "<name>'s" for an admin acting on someone else.
     private actRemoveClothing(target: number, group: string, invoker: number, subject: string, label: string): void {
+        this.bot.tellEcho(target);   // not checked afterwards, so make sure
         this.bot.removeItem(target, group);
         this.patchLocalAppearance(target, group, null);
         this.bot.whisper(invoker, `✅ Took ${subject} ${label} off.`);
