@@ -5,6 +5,10 @@ src/secrets.ts
 pending_update.txt
 pending_update_seen_*.txt
 feedback_status.json
+feedback_status.json.*
+replies.json
+replies_sent.json
+replies_sent.json.*
 lock_release_log.txt
 players.json
 pair_balances.json

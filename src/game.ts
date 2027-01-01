@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { BCConnection } from "./connection";
 import { log, logError, centralTimestamp } from "./logger";
+import { Feedback } from "./feedback";
 import { secrets, botRole, mainRoomName } from "./secrets";
 import { readPendingUpdate, getSeenVersion, markVersionSeen } from "./pendingUpdate";
 import {
@@ -18,8 +19,6 @@ import {
     ClothingDeal,
     DiceRoll,
     EndGameProposal,
-    FeedbackItemStatus,
-    FeedbackStatusEntry,
     GameConfig,
     GameState,
     HandoffEntry,
@@ -44,30 +43,6 @@ import {
 } from "./types";
 import { PICK_SLOTS, PickSlot, PICK_LIST_TOP_N, NEW_ITEMS, loadBcItemCatalog } from "./bondagePicker";
 import { writeHandoff, listPendingHandoffs, claimHandoff, writeResult, listPendingResults, markResultProcessed, listClaimedHandoffs } from "./handoff";
-
-const FEEDBACK_STATUS_LABELS: Record<FeedbackItemStatus, string> = {
-    pending: "⏳ Pending review",
-    reviewing: "🔍 Reviewing",
-    testing: "🧪 Testing",
-    implemented: "✅ Implemented",
-    declined: "❌ Declined",
-    partly_implemented: "🔧 Partly implemented",
-};
-
-// Statuses that count as "resolved" - shown to the submitter only once.
-const RESOLVED_FEEDBACK_STATUSES: ReadonlySet<FeedbackItemStatus> = new Set([
-    "implemented",
-    "declined",
-    "partly_implemented",
-]);
-
-// Statuses that are still "in progress" - covered by a single bundled
-// "we're reviewing it" ack rather than a per-item whisper.
-const REVIEWING_FEEDBACK_STATUSES: ReadonlySet<FeedbackItemStatus> = new Set([
-    "pending",
-    "reviewing",
-    "testing",
-]);
 
 // ============================================================
 // WinnersDice
@@ -648,9 +623,7 @@ export class WinnersDiceGame {
     private roomMembers: Map<number, Player>;
     private state: GameState;
 
-    private feedbackStatus: Record<string, FeedbackStatusEntry> = {};
-    private feedbackNotified: Set<number> = new Set();
-    private readonly feedbackStatusPath = path.join(__dirname, "..", "feedback_status.json");
+    private readonly feedback: Feedback;
     private readonly feedbackLogPath = path.join(__dirname, "..", "feedback.log");
 
     private playerRecords: Record<string, PlayerRecord> = {};
@@ -808,7 +781,22 @@ export class WinnersDiceGame {
         this.itemCatalog = loadBcItemCatalog(path.join(__dirname, "..", "..", "bc_items.json"), (msg) => log(msg));
         this.toyCatalog = loadToyCatalog(path.join(__dirname, "..", "ItemHandheld_toys_list.txt"), (msg) => log(msg));
         this.loadBondageUsage();
-        this.loadFeedbackStatus();
+        this.feedback = new Feedback({
+            folder: path.join(__dirname, ".."), prefix: "!", place: "game", admins: secrets.adminMemberNumbers,
+            nudge: "💬 Enjoyed that? Whisper me !feedback with any thoughts, ideas, or bugs. We read every one.",
+            log, logError, timestamp: centralTimestamp,
+            whisper: (m, text) => this.sendLongWhisper(m, text),
+            tellAway: (m, text) => { this.bot.addFriend(m); this.bot.beep(m, text); },
+            isInRoom: m => this.roomMembers.has(m),
+            present: () => [...this.roomMembers.keys()].filter(m => m !== this.bot.getMemberNumber()),
+            nameFor: m => this.roomMembers.get(m)?.name ?? `Player #${m}`,
+            personNamed: word => {
+                const name = word.replace(/^@/, "").toLowerCase();
+                return [...this.roomMembers.values()].find(p => p.name.toLowerCase() === name)?.memberNumber ?? null;
+            },
+            saved: m => this.markFeedbackGiven(m),
+        });
+        this.feedback.load();
         this.loadPlayerRecords();
         this.loadRegisteredPlayers();
         this.loadPairBalances();
@@ -938,7 +926,15 @@ export class WinnersDiceGame {
             }
         }
 
+        if (isWhisper && this.feedback.takes(sender, msg)) return;
+
         if (!msg.startsWith("!")) {
+            // Their answer to a reply we whispered them, unless a game may be waiting for it.
+            const negotiation = this.state.negotiation;
+            const playing = this.isMatchParticipant(sender)
+                || negotiation?.challenger.memberNumber === sender || negotiation?.opponent.memberNumber === sender;
+            if (isWhisper && !playing && !/^h(elp)?$/i.test(msg) && this.feedback.answers(sender, msg)) return;
+
             // While paused, ignore all conversational input from match participants
             // so players can RP freely. !pause / !resume are bang-commands so they
             // bypass this check. Non-participants are never routed here.
@@ -1083,10 +1079,10 @@ export class WinnersDiceGame {
                 this.handleSetStreak(sender, args);
                 break;
             case "!feedback":
-                this.handleFeedback(sender, args, isWhisper);
+                if (isWhisper) this.feedback.command(sender, args); else this.feedback.outLoud(sender);
                 break;
             case "!setstatus":
-                this.handleSetStatus(sender, args, isWhisper);
+                if (isWhisper) this.feedback.setStatus(sender, args);
                 break;
             case "!testlock":
                 this.handleTestLock(sender, args);
@@ -1586,8 +1582,10 @@ export class WinnersDiceGame {
             `=== Admin Commands ===\n` +
             `!reset - End the current match and reset\n` +
             `!setstreak <n> - Set streak bonus cap (default ${DEFAULT_MAX_STREAK})\n` +
-            `!setstatus <memberNumber> <status> - Update a player's feedback status\n` +
+            `!setstatus <memberNumber> <item number or all> <status> [note] - What came of a player's feedback; they hear it once\n` +
             `!feedback list - View all feedback\n` +
+            `!feedback remove <memberNumber> <item number> - Take out what isn't feedback\n` +
+            `!feedback <name> <text> - Write it down for someone in the room\n` +
             `!testlock [@name] - Instantly apply a test timer/password lock (self by default) - no match needed\n` +
             `!teststrip [@name] [group] - Report clothing act/advise verdict + worn items; if a group is named, try to remove it (wardrobe-helper live test)\n` +
             `!testredress @name [number|group] - List what you took off that player, numbered; reply a number (or pass one, e.g. "bra") to put it back on\n` +
@@ -8864,6 +8862,7 @@ export class WinnersDiceGame {
         // Matchmaking early-leave check runs regardless of game phase (the
         // phase branches below can return early).
         this.handleLookingLeave(memberNumber);
+        this.feedback.left(memberNumber);
 
         if (state.phase === "negotiating" && state.negotiation &&
             (state.negotiation.challenger.memberNumber === memberNumber || state.negotiation.opponent.memberNumber === memberNumber)) {
@@ -9084,165 +9083,8 @@ export class WinnersDiceGame {
     }
 
     // ============================================================
-    // FEEDBACK
+    // LONG WHISPERS
     // ============================================================
-
-    private handleFeedback(sender: number, args: string, isWhisper: boolean): void {
-        if (!isWhisper) return;
-
-        const trimmed = args.trim();
-        if (trimmed.toLowerCase() === "list") {
-            this.handleFeedbackList(sender);
-            return;
-        }
-
-        if (!trimmed) {
-            this.bot.whisper(sender, "Please include your feedback! e.g. !feedback The game was great but...");
-            return;
-        }
-
-        const name = this.roomMembers.get(sender)?.name ?? `Player #${sender}`;
-        const timestamp = centralTimestamp();
-        const line = `[${timestamp}] ${name} (#${sender}): ${trimmed}\n`;
-        try {
-            fs.appendFileSync(this.feedbackLogPath, line, "utf8");
-        } catch (err) {
-            logError(`[WD] Failed to write feedback.log: ${err}`);
-        }
-        log(`Feedback from ${name}: ${trimmed}`);
-
-        const key = String(sender);
-        const entry = this.feedbackStatus[key] ?? { name, items: [] };
-        entry.name = name;
-        entry.items.push({ timestamp, text: trimmed, status: "reviewing" });
-        this.feedbackStatus[key] = entry;
-        this.saveFeedbackStatus();
-
-        const playerRecord = this.playerRecords[key];
-        if (playerRecord && !playerRecord.feedbackGiven) {
-            playerRecord.feedbackGiven = true;
-            this.savePlayerRecords();
-        }
-
-        this.bot.whisper(sender, "Thank you for your feedback! 💬 We read everything and really appreciate it.");
-    }
-
-    private handleFeedbackList(sender: number): void {
-        if (!this.isAdmin(sender)) {
-            this.bot.whisper(sender, "Only the admin can use this command.");
-            return;
-        }
-
-        const entries = Object.entries(this.feedbackStatus);
-        if (entries.length === 0) {
-            this.bot.whisper(sender, "No feedback recorded yet.");
-            return;
-        }
-
-        const lines: string[] = [];
-        for (const [playerId, entry] of entries) {
-            lines.push(`${entry.name} (#${playerId}):`);
-            entry.items.forEach((item, i) => {
-                lines.push(`  ${i + 1}. [${FEEDBACK_STATUS_LABELS[item.status] ?? item.status}] ${item.text}`);
-            });
-        }
-
-        this.sendLongWhisper(sender, `=== Feedback Status ===\n${lines.join("\n")}`);
-    }
-
-    private handleSetStatus(sender: number, args: string, isWhisper: boolean): void {
-        if (!isWhisper) return;
-        if (!this.isAdmin(sender)) {
-            this.bot.whisper(sender, "Only the admin can use this command.");
-            return;
-        }
-
-        const parts = args.trim().split(/\s+/);
-        const playerId = parts[0];
-        const status = (parts[1] ?? "").toLowerCase() as FeedbackItemStatus;
-        const validStatuses: FeedbackItemStatus[] = ["reviewing", "testing", "implemented", "partly_implemented", "declined"];
-
-        if (!playerId || !/^\d+$/.test(playerId)) {
-            this.bot.whisper(sender, "Usage: !setstatus <memberNumber> <status>");
-            return;
-        }
-        if (!validStatuses.includes(status)) {
-            this.bot.whisper(sender, `Invalid status. Valid statuses: ${validStatuses.join(", ")}`);
-            return;
-        }
-
-        const entry = this.feedbackStatus[playerId];
-        if (!entry || entry.items.length === 0) {
-            this.bot.whisper(sender, `No feedback found for player #${playerId}.`);
-            return;
-        }
-
-        for (const item of entry.items) {
-            item.status = status;
-            item.statusShown = false;
-        }
-        this.saveFeedbackStatus();
-        this.bot.whisper(sender, `Updated ${entry.items.length} feedback item(s) for ${entry.name} (#${playerId}) to "${status}".`);
-    }
-
-    private loadFeedbackStatus(): void {
-        try {
-            const raw = fs.readFileSync(this.feedbackStatusPath, "utf8");
-            this.feedbackStatus = JSON.parse(raw);
-        } catch {
-            this.feedbackStatus = {};
-        }
-    }
-
-    private saveFeedbackStatus(): void {
-        try {
-            fs.writeFileSync(this.feedbackStatusPath, JSON.stringify(this.feedbackStatus, null, 2), "utf8");
-        } catch (err) {
-            logError(`[WD] Failed to write feedback_status.json: ${err}`);
-        }
-    }
-
-    private notifyFeedbackStatus(memberNumber: number, name: string): void {
-        if (this.feedbackNotified.has(memberNumber)) return;
-        const entry = this.feedbackStatus[String(memberNumber)];
-        if (!entry || entry.items.length === 0) return;
-        this.feedbackNotified.add(memberNumber);
-
-        let changed = false;
-
-        const resolvedToShow = entry.items.filter(item =>
-            RESOLVED_FEEDBACK_STATUSES.has(item.status) && !item.statusShown
-        );
-        if (resolvedToShow.length > 0) {
-            const lines = resolvedToShow.map((item, i) =>
-                `${i + 1}. "${item.text}" — ${FEEDBACK_STATUS_LABELS[item.status] ?? item.status}`
-            );
-            this.sendLongWhisper(memberNumber,
-                `Hi ${name}! Here's an update on the feedback you've sent us:\n` +
-                lines.join("\n") +
-                `\n\nThanks for helping us improve the game! 💕`
-            );
-            for (const item of resolvedToShow) {
-                item.statusShown = true;
-            }
-            changed = true;
-        }
-
-        const reviewingItems = entry.items.filter(item => REVIEWING_FEEDBACK_STATUSES.has(item.status));
-        if (reviewingItems.length > 0) {
-            const ackDate = entry.reviewingAckDate ? new Date(entry.reviewingAckDate) : null;
-            const hasNewSinceAck = reviewingItems.some(item => !ackDate || new Date(item.timestamp) > ackDate);
-            if (hasNewSinceAck) {
-                this.sendLongWhisper(memberNumber,
-                    `Hi ${name}! We've received your feedback and are reviewing it. We'll let you know when there's an update!`
-                );
-                entry.reviewingAckDate = new Date().toISOString();
-                changed = true;
-            }
-        }
-
-        if (changed) this.saveFeedbackStatus();
-    }
 
     // Whispers tend to get silently dropped by the BC server if they exceed
     // its max chat message length, so split long messages on line boundaries.
@@ -9310,7 +9152,7 @@ export class WinnersDiceGame {
         }
 
         this.nudgeChangelogIfBehind(memberNumber, isNewPlayer);
-        this.notifyFeedbackStatus(memberNumber, name);
+        this.feedback.arrived(memberNumber);
     }
 
     public onRoomSync(characters: BCCharacter[]): void {
@@ -9325,6 +9167,7 @@ export class WinnersDiceGame {
         // players were already present at the time of a full resync (e.g.
         // after a reconnect), which wouldn't otherwise fire onMemberJoin.
         if (this.activeHandoff) this.checkHandoffArrival();
+        this.feedback.everyoneOnce();
     }
 
     // Room greeting whispered to a joining player (never to the room, and
@@ -10189,6 +10032,13 @@ export class WinnersDiceGame {
             this.bot.whisper(opponent.memberNumber, `Your game room is ready — join "${handoff.roomName}" to begin!`);
             log(`[Handoff] Relayed room "${handoff.roomName}" to ${challenger.name} and ${opponent.name} for ${handoff.id}.`);
         }
+    }
+
+    private markFeedbackGiven(memberNumber: number): void {
+        const record = this.playerRecords[String(memberNumber)];
+        if (!record || record.feedbackGiven) return;
+        record.feedbackGiven = true;
+        this.savePlayerRecords();
     }
 
     // Reads feedback.log and returns the set of member numbers that have

@@ -170,7 +170,9 @@ Match runs normally using existing game logic. Room bot does **not** write to `p
 
 `feedback.log` (appendFileSync) is safe to write from any bot simultaneously.
 
-`bondage_usage.json` and `feedback_status.json` — **decision pending:** main-bot-only or per-bot files.
+`feedback_status.json` is shared: feedback.ts reads it again before every change if another bot wrote to it.
+
+`bondage_usage.json` — **decision pending:** main-bot-only or per-bot files.
 
 ### 7. Result write (room bot)
 
@@ -233,7 +235,7 @@ Adding a room bot = add a new entry here + a new BC account in secrets.ts.
 | handoffs/ | Both | Lobby writes pending; room bot claims+results |
 | feedback.log | Any bot | appendFileSync is safe concurrent |
 | bondage_usage.json | TBD | Decision pending |
-| feedback_status.json | TBD | Decision pending |
+| feedback_status.json, replies_sent.json | Any bot | Read again before a change if another bot wrote to it (feedback.ts) |
 
 ---
 
@@ -296,7 +298,7 @@ Temp `!testcufflock [@name] [keyNumber]` admin command exists for verifying this
 - **Leash mechanic** — test whether BC leash-drag socket events interact with room transitions; could be used to "pull" a player into the game room instead of just whispering them. Not blocking anything.
 - **Spectator participation** — spectators invited into service deals or end-of-game scenarios. Design TBD.
 - **Multiple room bots** — add more entries to PM2 config + BC accounts. No code changes needed beyond secrets.ts.
-- **bondage_usage.json / feedback_status.json ownership** — still shared (both roles read/write the same path, since both processes run from the same directory). Not fixed — worst case is last-writer-wins on usage stats or a feedback dedup flag, not a functional break, so this stayed deferred rather than blocking Phase 3.
+- **bondage_usage.json ownership** — still shared (both roles read/write the same path, since both processes run from the same directory). Not fixed — worst case is last-writer-wins on usage stats, not a functional break, so this stayed deferred rather than blocking Phase 3.
 - ~~**Entry timeout duration**~~ — resolved 2026-07-16: 5 minutes, matching the handoff's own expiry window.
 - ~~**Room type default**~~ — resolved 2026-07-16: defaults to Private on mismatch.
 - **Live testing** — none of Phase 3 has been run against a real BC connection yet (claim race between multiple room bots, the room rename/lock calls, the arrival tracking, all of it). Needs a real test pass with `gamebot1` actually running before trusting this in front of players.
