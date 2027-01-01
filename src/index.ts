@@ -2,6 +2,7 @@ import { BCConnection } from "./connection";
 import { WinnersDiceGame } from "./game";
 import { log, logError } from "./logger";
 import { decodeMessage } from "./decodeMessage";
+import { withoutPetVoice } from "./petVoice";
 import { ECHO_MESSAGE, hasEchoClothes } from "./echo";
 import { Player, BCChatMessage, BCRoomSync, BCMemberEvent } from "./types";
 import { botRole, secrets } from "./secrets";
@@ -94,13 +95,13 @@ async function main() {
         }
 
         if (data.Type === "Whisper") {
-            const msg = stripOOC(decodeMessage(data));
+            const msg = withoutPetVoice(stripOOC(decodeMessage(data)));
             log(`Whisper from ${name} (#${memberNumber}): ${msg}`);
             game.handleChatMessage(memberNumber, msg, true);
         }
 
         if (data.Type === "Chat") {
-            const msg = stripOOC(decodeMessage(data));
+            const msg = withoutPetVoice(stripOOC(decodeMessage(data)));
             game.handleChatMessage(memberNumber, msg, false);
         }
     });
